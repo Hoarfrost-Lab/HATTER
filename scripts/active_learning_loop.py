@@ -344,7 +344,7 @@ def seed_target(pool_datamodule, target_ec, n_seed, rng_seed=1234):
     return chosen
 
 
-def target_candidates(model, pool_datamodule, target_ec, device, min_depth=2):
+def target_candidates(model, pool_datamodule, target_ec, device, min_depth=2, mode='top1', train_datamodule=None):
     """Pool indices the model predicts to be the target EC, with hierarchical backoff.
 
     This is what makes the target experiment match its use case. A scientist
@@ -385,6 +385,59 @@ def target_candidates(model, pool_datamodule, target_ec, device, min_depth=2):
         logits = model.get_logits(loader)
     preds = logits.argmax(1).cpu().numpy()
     pred_ec = [ec_order[i] if i < len(ec_order) else '' for i in preds]
+
+    # ---- filter variants (--target_filter) ---------------------------------
+    # top1  : argmax == target, hierarchical backoff (published protocol)
+    # hier3 : everything predicted to the target's sub-subclass (3.5.1.- for 3.5.1.5)
+    # topK  : target among the K highest-scoring ECs (K = 5, 10)
+    # knnK  : target is the EC of one of the K nearest LABELLED sequences in the
+    #         current 128-d space (train + everything acquired); K = 1, 5.
+    #         Rationale: a lone test/pool member near one labelled positive is
+    #         found by a neighbour even when the EC centroid is still far away.
+    if mode != 'top1' and target_ec in ec_order:
+        t_idx = ec_order.index(target_ec)
+        if mode.startswith('top'):
+            K = int(mode[3:])
+            topk = torch.topk(logits, min(K, logits.shape[1]), dim=1).indices.cpu().numpy()
+            cand = [idx for idx, row in zip(unl, topk) if t_idx in row]
+            print(f'[target] filter {mode}: {len(cand)} candidates')
+            return cand, len(cand), 4
+        if mode == 'hier3':
+            want = '.'.join(target_ec.split('.')[:3])
+            cand = [idx for idx, pe in zip(unl, pred_ec) if pe and '.'.join(pe.split('.')[:3]) == want]
+            if cand:
+                print(f'[target] filter hier3: {len(cand)} candidates predicted {want}.-')
+                return cand, len(cand), 3
+            # fall through to the standard backoff (subclass) below
+        if mode.startswith('knn'):
+            K = int(mode[3:])
+            inner = getattr(model, 'model', model)          # raw projections, not centroid logits
+            with torch.no_grad():
+                zp = inner.get_logits(loader).to(device)      # (n_unlabeled, 128)
+                lab_ids, lab_ecs, lab_vecs = [], [], []
+                full = pool_datamodule.query_dataset.full_list
+                for s_id, ecs in train_datamodule.id_ec.items() if train_datamodule is not None else []:
+                    v = train_datamodule.emb.get(s_id) if hasattr(train_datamodule, 'emb') else None
+                    if v is not None:
+                        lab_vecs.append(v); lab_ecs.append(ecs if isinstance(ecs, str) else ecs[0])
+                for idx in pool_datamodule.labeled_indices:
+                    s_id = full[idx]; ecs = pool_datamodule.id_ec.get(s_id, [])
+                    v = pool_datamodule.emb.get(s_id) if hasattr(pool_datamodule, 'emb') else None
+                    if v is not None and ecs:
+                        lab_vecs.append(v); lab_ecs.append(ecs if isinstance(ecs, str) else ecs[0])
+                if lab_vecs:
+                    zl = torch.cat([inner(torch.stack(lab_vecs[i:i+4096]).to(device)) for i in range(0, len(lab_vecs), 4096)])
+                    is_t = torch.tensor([e == target_ec for e in lab_ecs], device=device)
+                    hit = []
+                    for i in range(0, len(zp), 2048):
+                        d = torch.cdist(zp[i:i+2048], zl)
+                        nn_idx = torch.topk(d, min(K, zl.shape[0]), dim=1, largest=False).indices
+                        hit.append(is_t[nn_idx].any(1))
+                    hit = torch.cat(hit).cpu().numpy()
+                    cand = [idx for idx, h in zip(unl, hit) if h]
+                    print(f'[target] filter {mode}: {len(cand)} candidates ({len(lab_vecs)} labelled refs, {int(is_t.sum())} target)')
+                    return cand, len(cand), 4
+                print('[target] filter knn: no labelled embeddings available; using top1')
     from collections import Counter as _C
     _pref = _C(".".join(e.split(".")[:2]) for e in pred_ec if e).most_common(3)
     print(f'[target-dbg] ec_order={len(ec_order)} target_in_order={target_ec in ec_order} '
@@ -571,7 +624,7 @@ def build_ec_centroids(model, train_datamodule, pool_datamodule, device):
 RANDOM_SEED_FALLBACK = 1234
 
 
-def run_CLEAN_active_learning_simulation(model, criterion, optimizer, al_strat, train_datamodule, pool_datamodule, eval_dataloader=None, n_instances=32, n_queries=3, generate_plots=False, save_path='.', adaptive_rate=100, learning_rate=0.0001, checkpoint_and_eval=False, train_data_path='./', eval_data_path='./', pool_data_path='./', train_filename='train', eval_filename='eval', pool_filename='./', pca=None, label_encoder=None, plot_tuple=None, save_recomputed_embeddings=False, maxsep=True, loss='triplet', model_name='CLEAN', metrics_save_path='training_metrics.json', emb_dir='/emb_data/', cache_dir='/distance_map/', clip_norm=False, temp=0.1, n_pos=9, _format_esm=False, test_data_list=[], update_regime='scratch', reference_set='train', replay_ratio=None, replay_selection='uniform_ec', eval_every=1, target_ec=None, n_seed_target=0, seed=RANDOM_SEED_FALLBACK):
+def run_CLEAN_active_learning_simulation(model, criterion, optimizer, al_strat, train_datamodule, pool_datamodule, eval_dataloader=None, n_instances=32, n_queries=3, generate_plots=False, save_path='.', adaptive_rate=100, learning_rate=0.0001, checkpoint_and_eval=False, train_data_path='./', eval_data_path='./', pool_data_path='./', train_filename='train', eval_filename='eval', pool_filename='./', pca=None, label_encoder=None, plot_tuple=None, save_recomputed_embeddings=False, maxsep=True, loss='triplet', model_name='CLEAN', metrics_save_path='training_metrics.json', emb_dir='/emb_data/', cache_dir='/distance_map/', clip_norm=False, temp=0.1, n_pos=9, _format_esm=False, test_data_list=[], update_regime='scratch', reference_set='train', replay_ratio=None, replay_selection='uniform_ec', eval_every=1, target_ec=None, n_seed_target=0, seed=RANDOM_SEED_FALLBACK, target_filter='top1'):
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     device = torch.device(device)
@@ -656,7 +709,7 @@ def run_CLEAN_active_learning_simulation(model, criterion, optimizer, al_strat, 
             n_cand = None
             _acq = n_instances
             if target_ec is not None:
-                cand, n_cand, _depth = target_candidates(model, pool_datamodule, target_ec, device)
+                cand, n_cand, _depth = target_candidates(model, pool_datamodule, target_ec, device, mode=target_filter, train_datamodule=train_datamodule)
                 _lvl = {4: 'exact', 3: 'sub-subclass', 2: 'subclass'}.get(_depth, 'NONE')
                 if cand:
                     # Rank within the shortlist. When it is smaller than the
@@ -937,7 +990,7 @@ def run_CLEAN_active_learning_simulation(model, criterion, optimizer, al_strat, 
                       'tier_rounds': match_tally,
                       'frac_exact': match_tally['exact'] / _tot,
                       'frac_degraded': match_tally['NONE'] / _tot,
-                      'seed': seed, 'seeded_ids': list(seeded_ids)},
+                      'seed': seed, 'seeded_ids': list(seeded_ids), 'target_filter': target_filter},
                      save_path + '/target_summary.json')
 
 
