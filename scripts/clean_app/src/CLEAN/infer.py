@@ -130,8 +130,17 @@ def infer_maxsep(train_data, test_data, model=None, report_metrics = False, pret
 
     ensure_dirs(out_dir)
     out_filename = out_dir +'/'+ test_data
-    write_max_sep_choices_topk(test_ids, ec_names, topk_vals, topk_idx,
-                               out_filename, gmm=gmm)
+    if inference == 'row':
+        # One nearest row -> one EC; maximum_separation needs >= 2 distances
+        # and is a centroid-era heuristic anyway. Same CSV format.
+        import csv as _csv
+        with open(out_filename + '_maxsep.csv', 'w', newline='') as fh:
+            w = _csv.writer(fh, delimiter=',')
+            for row, entry in enumerate(test_ids):
+                w.writerow([entry, 'EC:' + str(ec_names[topk_idx[row][0]]) + '/' + "{:.4f}".format(topk_vals[row][0])])
+    else:
+        write_max_sep_choices_topk(test_ids, ec_names, topk_vals, topk_idx,
+                                   out_filename, gmm=gmm)
     
     if return_filename:
         return out_dir+'/'+test_data+'_maxsep.csv'
