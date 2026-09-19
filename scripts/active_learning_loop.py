@@ -344,113 +344,88 @@ def seed_target(pool_datamodule, target_ec, n_seed, rng_seed=1234):
     return chosen
 
 
-def target_candidates(model, pool_datamodule, target_ec, device, min_depth=2, mode='top1', train_datamodule=None):
-    """Pool indices the model predicts to be the target EC, with hierarchical backoff.
+def target_candidates(model, pool_datamodule, target_ec, device, min_depth=2,
+                      filter_ref='centroid', filter_k=1, filter_level='ec4', train_datamodule=None):
+    """Pool indices shortlisted for the target, as a function of three choices.
 
-    This is what makes the target experiment match its use case. A scientist
-    hunting one function does not send the globally most uncertain sequences to
-    the bench; they send sequences their model thinks ARE the target, and the
-    assay returns yes or no. Acquisition then ranks within that shortlist.
+    filter_ref   'centroid': rank ECs by distance to their centroids (CLEAN's rule)
+                 'row'     : rank by distance to individual LABELLED sequences
+                             (train + everything acquired), each carrying its EC
+    filter_k     the target must be among the labels of the K nearest reference
+                 points (K nearest centroids = the K best-scoring ECs; K nearest
+                 rows may share ECs)
+    filter_level 'ec4'  : the exact EC counts
+                 'hier3': anything sharing the first three levels counts
 
-    BACKOFF BY EC PREFIX. Exact matches on the full EC are preferred, but when
-    none exist the shortlist widens to the same sub-subclass (2.7.7.- for a
-    2.7.7.6 target) and then the same subclass (2.7.-.-). Enzymes sharing three
-    EC levels catalyse closely related chemistry, so that is where the target's
-    undiscovered homologs actually sit -- a far better prior than the topping-up
-    from the whole pool this replaces, which silently turned the run into generic
-    acquisition. Backoff stops at `min_depth` rather than continuing to the top
-    level, because sharing only the first EC digit ("it is a transferase") says
-    almost nothing.
+    (centroid, 1, ec4) is the published protocol: argmax == target, with the
+    hierarchical backoff below when nothing matches exactly. The backoff is kept
+    ONLY for that cell so the baseline stays byte-identical; the other cells
+    widen the shortlist by construction and take no backoff.
 
-    Prediction is argmax over the same negated squared distances to EC centroids
-    that the acquisition functions score, so filter and ranking agree by
-    construction.
-
-    Returns (candidate_indices, n_candidates, depth_used). depth 4 is an exact
-    match, 3 is the sub-subclass, 2 the subclass; None means nothing at or above
-    min_depth, which with seeding in place indicates a real problem rather than
-    a cold start.
+    Returns (candidate_indices, n_candidates, depth_used); depth 4 = exact-level
+    match, 3 = sub-subclass, 2 = subclass, None = nothing found.
     """
     ec_order = getattr(model, '_ec_order', None) or []
     if not ec_order or not pool_datamodule.unlabeled_indices:
         return [], 0, None
-
-    # Use the datamodule's own unlabeled_dataloader and the model's get_logits --
-    # exactly what UncertaintySampling.query does. A hand-rolled DataLoader over
-    # query_dataset was unpacking batches wrong and produced a degenerate forward
-    # pass: all 32,309 pool sequences predicted into class 1.1. Sharing the
-    # acquisition path guarantees the filter and the ranking see the same tensor.
     loader, unl = pool_datamodule.unlabeled_dataloader()
-    with torch.no_grad():
-        logits = model.get_logits(loader)
-    preds = logits.argmax(1).cpu().numpy()
-    pred_ec = [ec_order[i] if i < len(ec_order) else '' for i in preds]
+    tparts = target_ec.split('.')
+    def matches(ec):
+        if not ec: return False
+        return ec == target_ec if filter_level == 'ec4' else '.'.join(ec.split('.')[:3]) == '.'.join(tparts[:3])
+    depth = 4 if filter_level == 'ec4' else 3
 
-    # ---- filter variants (--target_filter) ---------------------------------
-    # top1  : argmax == target, hierarchical backoff (published protocol)
-    # hier3 : everything predicted to the target's sub-subclass (3.5.1.- for 3.5.1.5)
-    # topK  : target among the K highest-scoring ECs (K = 5, 10)
-    # knnK  : target is the EC of one of the K nearest LABELLED sequences in the
-    #         current 128-d space (train + everything acquired); K = 1, 5.
-    #         Rationale: a lone test/pool member near one labelled positive is
-    #         found by a neighbour even when the EC centroid is still far away.
-    if mode != 'top1' and target_ec in ec_order:
-        t_idx = ec_order.index(target_ec)
-        if mode.startswith('top'):
-            K = int(mode[3:])
-            topk = torch.topk(logits, min(K, logits.shape[1]), dim=1).indices.cpu().numpy()
-            cand = [idx for idx, row in zip(unl, topk) if t_idx in row]
-            print(f'[target] filter {mode}: {len(cand)} candidates')
-            return cand, len(cand), 4
-        if mode == 'hier3':
-            want = '.'.join(target_ec.split('.')[:3])
-            cand = [idx for idx, pe in zip(unl, pred_ec) if pe and '.'.join(pe.split('.')[:3]) == want]
-            if cand:
-                print(f'[target] filter hier3: {len(cand)} candidates predicted {want}.-')
-                return cand, len(cand), 3
-            # fall through to the standard backoff (subclass) below
-        if mode.startswith('knn'):
-            K = int(mode[3:])
-            inner = getattr(model, 'model', model)          # raw projections, not centroid logits
-            with torch.no_grad():
-                zp = inner.get_logits(loader).to(device)      # (n_unlabeled, 128)
-                lab_ids, lab_ecs, lab_vecs = [], [], []
-                full = pool_datamodule.query_dataset.full_list
-                for s_id, ecs in train_datamodule.id_ec.items() if train_datamodule is not None else []:
-                    v = train_datamodule.emb.get(s_id) if hasattr(train_datamodule, 'emb') else None
+    if filter_ref == 'row':
+        inner = getattr(model, 'model', model)              # raw 128-d projections
+        with torch.no_grad():
+            zp = inner.get_logits(loader).to(device)
+            lab_vecs, lab_ecs = [], []
+            if train_datamodule is not None and hasattr(train_datamodule, 'emb'):
+                for s_id, ecs in train_datamodule.id_ec.items():
+                    v = train_datamodule.emb.get(s_id)
                     if v is not None:
                         lab_vecs.append(v); lab_ecs.append(ecs if isinstance(ecs, str) else ecs[0])
-                for idx in pool_datamodule.labeled_indices:
-                    s_id = full[idx]; ecs = pool_datamodule.id_ec.get(s_id, [])
-                    v = pool_datamodule.emb.get(s_id) if hasattr(pool_datamodule, 'emb') else None
-                    if v is not None and ecs:
-                        lab_vecs.append(v); lab_ecs.append(ecs if isinstance(ecs, str) else ecs[0])
-                if lab_vecs:
-                    zl = torch.cat([inner(torch.stack(lab_vecs[i:i+4096]).to(device)) for i in range(0, len(lab_vecs), 4096)])
-                    is_t = torch.tensor([e == target_ec for e in lab_ecs], device=device)
-                    hit = []
-                    for i in range(0, len(zp), 2048):
-                        d = torch.cdist(zp[i:i+2048], zl)
-                        nn_idx = torch.topk(d, min(K, zl.shape[0]), dim=1, largest=False).indices
-                        hit.append(is_t[nn_idx].any(1))
-                    hit = torch.cat(hit).cpu().numpy()
-                    cand = [idx for idx, h in zip(unl, hit) if h]
-                    print(f'[target] filter {mode}: {len(cand)} candidates ({len(lab_vecs)} labelled refs, {int(is_t.sum())} target)')
-                    return cand, len(cand), 4
-                print('[target] filter knn: no labelled embeddings available; using top1')
-    from collections import Counter as _C
-    _pref = _C(".".join(e.split(".")[:2]) for e in pred_ec if e).most_common(3)
-    print(f'[target-dbg] ec_order={len(ec_order)} target_in_order={target_ec in ec_order} '
-          f'n_unlabeled={len(unl)} top-prefixes={_pref}')
+            full = pool_datamodule.query_dataset.full_list
+            for idx in pool_datamodule.labeled_indices:
+                s_id = full[idx]; ecs = pool_datamodule.id_ec.get(s_id, [])
+                v = pool_datamodule.emb.get(s_id) if hasattr(pool_datamodule, 'emb') else None
+                if v is not None and ecs:
+                    lab_vecs.append(v); lab_ecs.append(ecs if isinstance(ecs, str) else ecs[0])
+            if not lab_vecs:
+                print('[target] filter row: no labelled embeddings available; empty shortlist')
+                return [], 0, None
+            zl = torch.cat([inner(torch.stack(lab_vecs[i:i+4096]).to(device)) for i in range(0, len(lab_vecs), 4096)])
+            ok = torch.tensor([matches(e) for e in lab_ecs], device=device)
+            K = min(filter_k, zl.shape[0]); hit = []
+            for i in range(0, len(zp), 1024):
+                d = torch.cdist(zp[i:i+1024], zl)
+                nn_idx = torch.topk(d, K, dim=1, largest=False).indices
+                hit.append(ok[nn_idx].any(1))
+            hit = torch.cat(hit).cpu().numpy()
+        cand = [idx for idx, h in zip(unl, hit) if h]
+        print(f'[target] filter row/k{filter_k}/{filter_level}: {len(cand)} candidates '
+              f'({len(lab_vecs)} labelled rows, {int(ok.sum())} matching)')
+        return cand, len(cand), (depth if cand else None)
 
-    tparts = target_ec.split('.')
-    for depth in range(4, min_depth - 1, -1):
-        want = '.'.join(tparts[:depth])
-        cand = [idx for idx, pe in zip(unl, pred_ec)
-                if pe and '.'.join(pe.split('.')[:depth]) == want]
-        if cand:
-            return cand, len(cand), depth
-    return [], 0, None
+    # centroid reference: logits are negated squared distances to EC centroids
+    with torch.no_grad():
+        logits = model.get_logits(loader)
+    if filter_k == 1 and filter_level == 'ec4':
+        # published protocol, with hierarchical backoff
+        preds = logits.argmax(1).cpu().numpy()
+        pred_ec = [ec_order[i] if i < len(ec_order) else '' for i in preds]
+        for d in range(4, min_depth - 1, -1):
+            want = '.'.join(tparts[:d])
+            cand = [idx for idx, pe in zip(unl, pred_ec) if pe and '.'.join(pe.split('.')[:d]) == want]
+            if cand:
+                return cand, len(cand), d
+        return [], 0, None
+    K = min(filter_k, logits.shape[1])
+    topk = torch.topk(logits, K, dim=1).indices.cpu().numpy()
+    okv = [matches(e) for e in ec_order]
+    cand = [idx for idx, row in zip(unl, topk) if any(okv[i] for i in row if i < len(okv))]
+    print(f'[target] filter centroid/k{filter_k}/{filter_level}: {len(cand)} candidates')
+    return cand, len(cand), (depth if cand else None)
 
 
 def oracle_results(pool_datamodule, acquired_idx, target_ec):
@@ -624,7 +599,7 @@ def build_ec_centroids(model, train_datamodule, pool_datamodule, device):
 RANDOM_SEED_FALLBACK = 1234
 
 
-def run_CLEAN_active_learning_simulation(model, criterion, optimizer, al_strat, train_datamodule, pool_datamodule, eval_dataloader=None, n_instances=32, n_queries=3, generate_plots=False, save_path='.', adaptive_rate=100, learning_rate=0.0001, checkpoint_and_eval=False, train_data_path='./', eval_data_path='./', pool_data_path='./', train_filename='train', eval_filename='eval', pool_filename='./', pca=None, label_encoder=None, plot_tuple=None, save_recomputed_embeddings=False, maxsep=True, loss='triplet', model_name='CLEAN', metrics_save_path='training_metrics.json', emb_dir='/emb_data/', cache_dir='/distance_map/', clip_norm=False, temp=0.1, n_pos=9, _format_esm=False, test_data_list=[], update_regime='scratch', reference_set='train', replay_ratio=None, replay_selection='uniform_ec', eval_every=1, target_ec=None, n_seed_target=0, seed=RANDOM_SEED_FALLBACK, target_filter='top1'):
+def run_CLEAN_active_learning_simulation(model, criterion, optimizer, al_strat, train_datamodule, pool_datamodule, eval_dataloader=None, n_instances=32, n_queries=3, generate_plots=False, save_path='.', adaptive_rate=100, learning_rate=0.0001, checkpoint_and_eval=False, train_data_path='./', eval_data_path='./', pool_data_path='./', train_filename='train', eval_filename='eval', pool_filename='./', pca=None, label_encoder=None, plot_tuple=None, save_recomputed_embeddings=False, maxsep=True, loss='triplet', model_name='CLEAN', metrics_save_path='training_metrics.json', emb_dir='/emb_data/', cache_dir='/distance_map/', clip_norm=False, temp=0.1, n_pos=9, _format_esm=False, test_data_list=[], update_regime='scratch', reference_set='train', replay_ratio=None, replay_selection='uniform_ec', eval_every=1, target_ec=None, n_seed_target=0, seed=RANDOM_SEED_FALLBACK, filter_ref='centroid', filter_k=1, filter_level='ec4', eval_inference='centroid'):
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     device = torch.device(device)
@@ -709,7 +684,7 @@ def run_CLEAN_active_learning_simulation(model, criterion, optimizer, al_strat, 
             n_cand = None
             _acq = n_instances
             if target_ec is not None:
-                cand, n_cand, _depth = target_candidates(model, pool_datamodule, target_ec, device, mode=target_filter, train_datamodule=train_datamodule)
+                cand, n_cand, _depth = target_candidates(model, pool_datamodule, target_ec, device, filter_ref=filter_ref, filter_k=filter_k, filter_level=filter_level, train_datamodule=train_datamodule)
                 _lvl = {4: 'exact', 3: 'sub-subclass', 2: 'subclass'}.get(_depth, 'NONE')
                 if cand:
                     # Rank within the shortlist. When it is smaller than the
@@ -973,7 +948,8 @@ def run_CLEAN_active_learning_simulation(model, criterion, optimizer, al_strat, 
                          emb_out_dir=emb_dir,
                          _format_esm=_format_esm,
                          maxsep=maxsep,
-                         model_name=model_name)
+                         model_name=model_name,
+                         inference=eval_inference)
 
         #exiting due to lack of points to complete round
         if exit_round:
@@ -990,7 +966,7 @@ def run_CLEAN_active_learning_simulation(model, criterion, optimizer, al_strat, 
                       'tier_rounds': match_tally,
                       'frac_exact': match_tally['exact'] / _tot,
                       'frac_degraded': match_tally['NONE'] / _tot,
-                      'seed': seed, 'seeded_ids': list(seeded_ids), 'target_filter': target_filter},
+                      'seed': seed, 'seeded_ids': list(seeded_ids), 'filter_ref': filter_ref, 'filter_k': filter_k, 'filter_level': filter_level, 'eval_inference': eval_inference},
                      save_path + '/target_summary.json')
 
 

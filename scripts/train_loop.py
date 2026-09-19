@@ -410,7 +410,7 @@ def train_CLEAN_model(model, criterion, optimizer, train_dataloader, train_emb, 
     else:
         return model, None, (epoch_losses)
 
-def test_CLEAN_model(model, train_data_path='./', test_data_path='./', device='cpu', dtype=torch.float32, train_name='train', test_name='test', model_name='CLEAN', checkpoint_dir='./', metrics_save_path='test_metrics.json', train_emb=None, emb_out_dir='/emb_data/', _format_esm=False, maxsep=True):
+def test_CLEAN_model(model, train_data_path='./', test_data_path='./', device='cpu', dtype=torch.float32, train_name='train', test_name='test', model_name='CLEAN', checkpoint_dir='./', metrics_save_path='test_metrics.json', train_emb=None, emb_out_dir='/emb_data/', _format_esm=False, maxsep=True, inference='centroid'):
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     device = torch.device(device)
 
@@ -434,7 +434,8 @@ def test_CLEAN_model(model, train_data_path='./', test_data_path='./', device='c
                                                                                                   out_dir=checkpoint_dir, 
                                                                                                   emb_out_dir=emb_out_dir,
                                                                                                   train_emb=train_emb,
-                                                                                                  _format_esm=_format_esm)
+                                                                                                  _format_esm=_format_esm,
+                                                                                                  inference=inference)
 
         decoded_labels = [list(map(convert_string_to_list, x))[0] for x in true_label]
         decoded_preds = [list(map(convert_string_to_list, x))[0] for x in pred_label]

@@ -72,7 +72,7 @@ def infer_pvalue(train_data, test_data, model=None, report_metrics = False, pret
         #print('-' * 75)
 
 
-def infer_maxsep(train_data, test_data, model=None, report_metrics = False, pretrained=True, model_name=None, gmm = None, train_path='./', test_path='./', emb_out_dir='/emb_data/', pretrained_weights_path='weights.pth', out_dir='./results/', train_emb=None, _format_esm=False, return_filename=False, train_mode=False):
+def infer_maxsep(train_data, test_data, model=None, report_metrics = False, pretrained=True, model_name=None, gmm = None, train_path='./', test_path='./', emb_out_dir='/emb_data/', pretrained_weights_path='weights.pth', out_dir='./results/', train_emb=None, _format_esm=False, return_filename=False, train_mode=False, inference='centroid'):
     use_cuda = torch.cuda.is_available()
     device = torch.device("cuda" if use_cuda else "cpu")
     dtype = torch.float32
@@ -105,8 +105,25 @@ def infer_maxsep(train_data, test_data, model=None, report_metrics = False, pret
     # (maximum_separation inspects exactly those), so build them directly
     # instead of materialising the full (n_test x n_ec) nested dict. See
     # get_topk_dist_test for why this matters in an AL loop.
-    test_ids, ec_names, topk_vals, topk_idx = get_topk_dist_test(
-        emb_train, emb_test, ec_id_dict_train, id_ec_test, device, dtype)
+    if inference == 'row':
+        # Nearest-LABELLED-SEQUENCE inference: every reference row is its own
+        # lookup point carrying its EC, and the prediction is the EC of the
+        # single nearest row. Used when the run's shortlist is row-based, so
+        # that evaluation matches the rule the loop acted on. emb_train rows
+        # are ordered as load_embeddings orders them: by EC, then by member.
+        row_ecs = [ec for ec in ec_id_dict_train for _ in ec_id_dict_train[ec]]
+        test_ids = list(id_ec_test.keys())
+        vals, idxs = [], []
+        lookup = emb_train.to(device=device, dtype=dtype)
+        for start in range(0, emb_test.shape[0], 512):
+            d = torch.cdist(emb_test[start:start + 512].to(device=device, dtype=dtype), lookup)
+            v, i = torch.topk(d, 1, dim=1, largest=False)
+            vals.append(v.cpu()); idxs.append(i.cpu())
+        topk_vals, topk_idx = torch.cat(vals).numpy(), torch.cat(idxs).numpy()
+        ec_names = row_ecs
+    else:
+        test_ids, ec_names, topk_vals, topk_idx = get_topk_dist_test(
+            emb_train, emb_test, ec_id_dict_train, id_ec_test, device, dtype)
 
     if not train_mode:
         seed_everything()
