@@ -206,7 +206,14 @@ def build_reference_set(train_datamodule, pool_datamodule, train_data_path,
         for line in fh:
             parts = line.rstrip('\n').split('\t')
             if parts and parts[0]:
-                rows.append(parts[:3])
+                # Entry and EC only. The sequence column is never read back:
+                # get_ec_id_dict takes columns 0 and 1, and the embeddings are
+                # handed to test_CLEAN_model as a tensor rather than recomputed
+                # from sequence. Carrying it made this file ~57 MB and it is
+                # written once per round, which is 2.1 GB of duplicated
+                # sequence per run; dropping it gives ~2.8 MB a round. Acquired
+                # rows below were already written without it.
+                rows.append(parts[:2] + [''])
                 seen.add(parts[0])
 
     emb_map = dict(train_datamodule.emb)
