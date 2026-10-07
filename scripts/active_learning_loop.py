@@ -792,6 +792,31 @@ def run_CLEAN_active_learning_simulation(model, criterion, optimizer, al_strat, 
         print(f'Round [{i_cycle}/{n_queries}], Training Loss: {avg_epoch_loss:.4f}')
         #____________________________________________________________________#
 
+        # --- per-round snapshot of the representation ------------------------
+        # Each round's training ends by writing CLEAN_final.pth to the SAME
+        # run-root path, so every round overwrites the last and only the final
+        # weights survive. Any round-by-round comparison of embedding geometry
+        # is then really the labelled set growing under one fixed
+        # representation. Saving the state here, into the round directory,
+        # keeps the model AS IT WAS at that round.
+        #
+        # Additive: nothing in the loop reads these files, so results are
+        # unchanged. SNAP_ROUNDS (default "0,10,20,40") limits which rounds are
+        # kept, since each file is ~4 MB; the last round is always kept.
+        try:
+            _keep = {int(x) for x in os.environ.get("SNAP_ROUNDS", "0,10,20,40").split(",")
+                     if x.strip().isdigit()}
+            if i_cycle in _keep or i_cycle == n_queries:
+                _rd = os.path.join(save_path, "round_{}".format(i_cycle))
+                os.makedirs(_rd, exist_ok=True)
+                _m = model.model if hasattr(model, "model") else model
+                torch.save(_m.state_dict(), os.path.join(_rd, "CLEAN_round.pth"))
+                print("[ckpt] round {} snapshot -> {}/CLEAN_round.pth".format(i_cycle, _rd),
+                      flush=True)
+        except Exception as _e:
+            print("[ckpt] round {} snapshot failed: {}".format(i_cycle, _e), flush=True)
+        # ---------------------------------------------------------------------
+
         #not enough instances to do requested amount so reset the indices
         if len(pool_datamodule.unlabeled_indices) < n_instances:
             #pool_datamodule.reset() #dont think reset is the right functionality from experimental context
