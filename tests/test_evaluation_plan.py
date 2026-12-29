@@ -3,8 +3,11 @@ import json
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+import torch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
-from evaluation_plan import due, groups_for, load_plan, target_metrics
+from evaluation_plan import due, groups_for, load_plan, target_metrics, save_snapshot
 
 
 class TestSchedule(unittest.TestCase):
@@ -36,6 +39,32 @@ class TestSchedule(unittest.TestCase):
             self.assertIn('ranking', groups_for(plan, 'b', 0, False))
             self.assertIn('hierarchy', groups_for(plan, 'a', 7, True))
         self.assertEqual(load_plan('auto', None, None)['tests'], {})
+
+    def test_snapshot_precedence(self):
+        net = torch.nn.Linear(2, 1)
+        pool = SimpleNamespace(labeled_indices=[2, 0],
+                               query_dataset=SimpleNamespace(full_list=['a', 'b', 'c']))
+        with tempfile.TemporaryDirectory() as d, patch.dict('os.environ', SNAP_ROUNDS='1, 3'):
+            folder = Path(d)
+            ids = folder / 'labeled_ids.json'
+            with patch('torch.save', wraps=torch.save) as write:
+                def run(plan):
+                    rounds = []
+                    for i in range(5):
+                        before = write.call_count
+                        save_snapshot(plan, i, i == 4, d, net, pool)
+                        if write.call_count != before:
+                            self.assertEqual(write.call_count, before + 1)
+                            rounds.append(i)
+                    return rounds
+                self.assertEqual(run(None), [1, 3, 4])
+                self.assertFalse(ids.exists())
+                self.assertEqual(run({'tests': {}}), [])
+                self.assertEqual(run({'snapshots': {'rounds': [2]}}), [2])
+                self.assertEqual(json.loads(ids.read_text()), ['c', 'a'])
+                write.side_effect = OSError('write failure')
+                with self.assertRaises(OSError):
+                    save_snapshot({'snapshots': {'final': True}}, 4, True, d, net, pool)
 
     def test_zero_support(self):
         m=target_metrics([['X'],['Y']],[['X'],['Z']],'Z')

@@ -15,11 +15,20 @@ with tempfile.TemporaryDirectory() as directory:
         'snapshots': {'every': 1}}
     dense = {'tests': {name: {'full': {'every': 1}} for name in ('closed', 'open')},
              'snapshots': {'every': 1}}
+    # A custom plan takes precedence over even an all-round legacy setting.
+    import os
+    os.environ['SNAP_ROUNDS'] = '0,1,2,3,4'
     for label, plan in [('selective',selective), ('dense',dense)]:
         path = root/(label+'.json')
         path.write_text(json.dumps(plan))
         simulate(root, CURRENT, root/label, 'uncertainty_sampling', plan=path)
     simulate(root, CURRENT, root/'auto', 'uncertainty_sampling', plan='auto')
+    sparse = dict(selective, snapshots={'rounds': [2]})
+    path = root/'sparse.json'
+    path.write_text(json.dumps(sparse))
+    simulate(root, CURRENT, root/'sparse', 'uncertainty_sampling', plan=path)
+    for filename in ('CLEAN_round.pth', 'labeled_ids.json'):
+        assert list((root/'sparse').rglob(filename)) == [root/'sparse'/'round_2'/filename]
     def read(d, name):
         return json.loads((d/(name+'_metrics.json')).read_text())
     for i in range(5):

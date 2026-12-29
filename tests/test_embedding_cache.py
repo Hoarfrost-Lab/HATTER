@@ -58,6 +58,16 @@ class TestCache(unittest.TestCase):
             self.assertTrue(torch.equal(value, self.v))
             self.assertIsInstance(read_embedding(self.pt), dict)
 
+    def test_stream_larger_than_cache(self):
+        cache = EmbeddingCache(96, max_entries=2)
+        for i in range(32):
+            path = self.root / f'feature_{i}.pt'
+            torch.save(self.v + i, path)
+            self.assertTrue(torch.equal(cache.read(path, format_esm), self.v + i))
+            self.assertLessEqual(len(cache.entries), 2)
+            self.assertLessEqual(cache.used, 64)
+        self.assertEqual(cache.used, 64)
+
     def test_byte_limit_and_eviction(self):
         cache = EmbeddingCache(32)
         other = self.root / 'C.pt'

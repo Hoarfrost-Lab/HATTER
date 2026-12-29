@@ -61,6 +61,29 @@ def due(rule, round_id, final):
             ('every' in rule and round_id % rule['every'] == 0))
 
 
+def save_snapshot(plan, round_id, final, folder, model, pool):
+    """Use the original SNAP_ROUNDS policy only when no explicit plan is active."""
+    if plan is None:
+        rounds = os.environ.get('SNAP_ROUNDS', '0,10,20,40').split(',')
+        if not final and round_id not in {int(s) for s in rounds if s.strip().isdigit()}:
+            return
+    elif not due(plan.get('snapshots', {}), round_id, final):
+        return
+
+    try:
+        inner = getattr(model, 'model', model)
+        torch.save(inner.state_dict(), os.path.join(folder, 'CLEAN_round.pth'))
+        if plan is not None:
+            ids = [pool.query_dataset.full_list[i] for i in pool.labeled_indices]
+            (Path(folder) / 'labeled_ids.json').write_text(json.dumps(ids))
+        print(f'[ckpt] round {round_id} snapshot -> {folder}/CLEAN_round.pth', flush=True)
+    except Exception as exc:
+        if plan is not None:
+            raise
+        # Preserve the best-effort behavior of legacy simulations.
+        print(f'[ckpt] round {round_id} snapshot failed: {exc}', flush=True)
+
+
 def groups_for(plan, name, round_id, final):
     groups = {k for k, rule in plan['tests'][name].items() if due(rule, round_id, final)}
     if 'full' in groups:
