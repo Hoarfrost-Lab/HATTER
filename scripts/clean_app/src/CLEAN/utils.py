@@ -8,6 +8,7 @@ import numpy as np
 import subprocess
 import pickle
 from .distance_map import get_dist_map
+from .embedding_cache import read_embedding
 from tqdm import tqdm
 
 def seed_everything(seed=1234):
@@ -65,9 +66,9 @@ def load_emb(lookup, path='./', emb_out_dir='/emb_data/', _format_esm=True):
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
 
     if _format_esm:
-        esm = format_esm(torch.load(path+'/'+emb_out_dir+'/'+lookup+'.pt')).to(device)
+        esm = read_embedding(path+'/'+emb_out_dir+'/'+lookup+'.pt', format_esm).to(device)
     else:
-        esm = torch.load(path+'/'+emb_out_dir+'/'+lookup+'.pt').to(device)
+        esm = read_embedding(path+'/'+emb_out_dir+'/'+lookup+'.pt').to(device)
     
     return esm.unsqueeze(0)
 

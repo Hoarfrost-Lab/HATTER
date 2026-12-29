@@ -158,3 +158,9 @@ simulation-mode contrastive mining, `--precomputed`, MC-dropout masking,
 pool-size clamping) from opt-in additions behind new flags. Re-running a
 published configuration on current `main` may differ in those respects;
 check out the tag to reproduce the paper exactly.
+
+### Reusing precomputed embeddings in simulations
+
+Precomputed triplet simulations reuse up to 512 MiB of raw CPU tensor data per process. Python metadata uses extra memory. Use `--embedding_cache_mib 0` to disable reuse, or choose a smaller budget if memory is limited. Other runs default to zero. The cache checks file identity, size and timestamps on access and evicts least recently used tensors. Keep embedding files stable for the duration of a run. Learned projections, labels and predictions are recomputed as before.
+
+For a regression check, run `python -m unittest discover -s tests` and `python tests/check_simulation_cache.py` from the repository root in the HATTER environment. To compare with an earlier checkout, pass its scripts directory as the positional argument to the second command. That comparison uses synthetic vectors, two test sets and three acquisition methods. It uses deterministic CUDA kernels so small changes in the summation order do not obscure regressions.
