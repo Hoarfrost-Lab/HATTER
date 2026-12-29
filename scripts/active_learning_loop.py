@@ -599,7 +599,7 @@ def build_ec_centroids(model, train_datamodule, pool_datamodule, device):
 RANDOM_SEED_FALLBACK = 1234
 
 
-def run_CLEAN_active_learning_simulation(model, criterion, optimizer, al_strat, train_datamodule, pool_datamodule, eval_dataloader=None, n_instances=32, n_queries=3, generate_plots=False, save_path='.', adaptive_rate=100, learning_rate=0.0001, checkpoint_and_eval=False, train_data_path='./', eval_data_path='./', pool_data_path='./', train_filename='train', eval_filename='eval', pool_filename='./', pca=None, label_encoder=None, plot_tuple=None, save_recomputed_embeddings=False, maxsep=True, loss='triplet', model_name='CLEAN', metrics_save_path='training_metrics.json', emb_dir='/emb_data/', cache_dir='/distance_map/', clip_norm=False, temp=0.1, n_pos=9, _format_esm=False, test_data_list=[], update_regime='scratch', reference_set='train', replay_ratio=None, replay_selection='uniform_ec', eval_every=1, target_ec=None, n_seed_target=0, seed=RANDOM_SEED_FALLBACK, filter_ref='centroid', filter_k=1, filter_level='ec4', eval_inference='centroid'):
+def run_CLEAN_active_learning_simulation(model, criterion, optimizer, al_strat, train_datamodule, pool_datamodule, eval_dataloader=None, n_instances=32, n_queries=3, generate_plots=False, save_path='.', adaptive_rate=100, learning_rate=0.0001, checkpoint_and_eval=False, train_data_path='./', eval_data_path='./', pool_data_path='./', train_filename='train', eval_filename='eval', pool_filename='./', pca=None, label_encoder=None, plot_tuple=None, save_recomputed_embeddings=False, maxsep=True, loss='triplet', model_name='CLEAN', metrics_save_path='training_metrics.json', emb_dir='/emb_data/', cache_dir='/distance_map/', clip_norm=False, temp=0.1, n_pos=9, _format_esm=False, test_data_list=[], update_regime='scratch', reference_set='train', replay_ratio=None, replay_selection='uniform_ec', eval_every=1, target_ec=None, n_seed_target=0, seed=RANDOM_SEED_FALLBACK, filter_ref='centroid', filter_k=1, filter_level='ec4', eval_inference='centroid', eval_plan=None):
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     device = torch.device(device)
@@ -639,6 +639,10 @@ def run_CLEAN_active_learning_simulation(model, criterion, optimizer, al_strat, 
 
     if plot_tuple is not None and generate_plots:
         pool_ids_full, pool_embeddings_full, pool_ecs_full = plot_tuple
+
+    if eval_plan is not None:
+        from evaluation_plan import due, evaluate, groups_for
+        save_metrics(eval_plan, os.path.join(save_path, 'evaluation_plan.json'))
 
     pool_datamodule.random_init(n_samples=n_instances)
     indices = pool_datamodule.labeled_indices
@@ -923,33 +927,59 @@ def run_CLEAN_active_learning_simulation(model, criterion, optimizer, al_strat, 
         #            extra_folder='/round_{}/{}/recomputed/'.format(cache_dir, i_cycle), 
         #            train_file=pool_filename)
 
-        # Evaluation dominates round cost: it infers every test sequence and,
-        # under train_plus_acquired, rebuilds the reference set too. Skipping it
-        # on most rounds is what makes a full-pool sweep affordable. The LAST
-        # round always evaluates, so the endpoint is never lost to the stride.
-        _do_eval = (eval_every <= 1) or (i_cycle % eval_every == 0) or (i_cycle == n_queries)
-        for (test_data_name, test_data_path, test_data) in (test_data_list if _do_eval else []):
-            _ref_path, _ref_name = train_data_path, train_filename
-            _ref_emb = reformat_emb(train_datamodule.emb, train_datamodule.ec_id_dict)
-            if reference_set == 'train_plus_acquired':
-                _ref_path, _ref_name, _ref_emb = build_reference_set(
-                    train_datamodule, pool_datamodule, train_data_path,
-                    train_filename, save_path + '/round_{}'.format(i_cycle))
+        if eval_plan is not None:
+            final = exit_round or i_cycle == n_queries
+            folder = os.path.join(save_path, f'round_{i_cycle}')
+            if due(eval_plan.get('snapshots', {}), i_cycle, final):
+                inner = getattr(model, 'model', model)
+                torch.save(inner.state_dict(), os.path.join(folder, 'CLEAN_round.pth'))
+                save_metrics([pool_datamodule.query_dataset.full_list[i]
+                              for i in pool_datamodule.labeled_indices],
+                             os.path.join(folder, 'labeled_ids.json'))
+            scheduled = [(test, groups_for(eval_plan, test[0], i_cycle, final))
+                         for test in test_data_list]
+            if any(groups for _, groups in scheduled):
+                if reference_set == 'train_plus_acquired':
+                    ref = build_reference_set(train_datamodule, pool_datamodule,
+                                              train_data_path, train_filename, folder)
+                else:
+                    ref = (train_data_path, train_filename,
+                           reformat_emb(train_datamodule.emb, train_datamodule.ec_id_dict))
+                for test, groups in scheduled:
+                    if groups:
+                        evaluate(groups, target_ec, model, ref, test, folder,
+                                 emb_dir, _format_esm, eval_inference, maxsep, model_name)
+                del ref
+            # Identical dropout state entering the next acquisition regardless of testing.
+            model.eval()
+        else:
+            # Evaluation dominates round cost: it infers every test sequence and,
+            # under train_plus_acquired, rebuilds the reference set too. Skipping it
+            # on most rounds is what makes a full-pool sweep affordable. The LAST
+            # round always evaluates, so the endpoint is never lost to the stride.
+            _do_eval = (eval_every <= 1) or (i_cycle % eval_every == 0) or (i_cycle == n_queries)
+            for (test_data_name, test_data_path, test_data) in (test_data_list if _do_eval else []):
+                _ref_path, _ref_name = train_data_path, train_filename
+                _ref_emb = reformat_emb(train_datamodule.emb, train_datamodule.ec_id_dict)
+                if reference_set == 'train_plus_acquired':
+                    _ref_path, _ref_name, _ref_emb = build_reference_set(
+                        train_datamodule, pool_datamodule, train_data_path,
+                        train_filename, save_path + '/round_{}'.format(i_cycle))
 
-            test_CLEAN_model(model=model, 
-                         train_data_path=_ref_path, 
-                         test_data_path=test_data_path, 
-                         device=device, 
-                         train_name=_ref_name, 
-                         test_name=test_data_name, 
-                         checkpoint_dir=save_path+'/round_{}'.format(i_cycle), 
-                         metrics_save_path=test_data_name+'_metrics.json',
-                         train_emb=_ref_emb,
-                         emb_out_dir=emb_dir,
-                         _format_esm=_format_esm,
-                         maxsep=maxsep,
-                         model_name=model_name,
-                         inference=eval_inference)
+                test_CLEAN_model(model=model,
+                             train_data_path=_ref_path,
+                             test_data_path=test_data_path,
+                             device=device,
+                             train_name=_ref_name,
+                             test_name=test_data_name,
+                             checkpoint_dir=save_path+'/round_{}'.format(i_cycle),
+                             metrics_save_path=test_data_name+'_metrics.json',
+                             train_emb=_ref_emb,
+                             emb_out_dir=emb_dir,
+                             _format_esm=_format_esm,
+                             maxsep=maxsep,
+                             model_name=model_name,
+                             inference=eval_inference)
 
         #exiting due to lack of points to complete round
         if exit_round:

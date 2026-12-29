@@ -298,34 +298,35 @@ def get_ec_pos_dict(mlb, true_label, pred_label):
         
     return label_pos_dict
 
-def get_eval_metrics(pred_label, pred_probs, true_label, all_label):
+def get_eval_metrics(pred_label, pred_probs, true_label, all_label, groups=None):
+    classification = groups is None or 'classification' in groups
+    ranking = groups is None or 'ranking' in groups
     mlb = MultiLabelBinarizer()
     mlb.fit([list(all_label)])
     n_test = len(pred_label)
     pred_m = np.zeros((n_test, len(mlb.classes_)))
     true_m = np.zeros((n_test, len(mlb.classes_)))
-    # for including probability
-    pred_m_auc = np.zeros((n_test, len(mlb.classes_)))
-    label_pos_dict = get_ec_pos_dict(mlb, true_label, pred_label)
+    if ranking:
+        pred_m_auc = np.zeros((n_test, len(mlb.classes_)))
+        label_pos_dict = get_ec_pos_dict(mlb, true_label, pred_label)
     for i in range(n_test):
         pred_m[i] = mlb.transform([pred_label[i]])
         true_m[i] = mlb.transform([true_label[i]])
-         # fill in probabilities for prediction
-        labels, probs = pred_label[i], pred_probs[i]
-        for label, prob in zip(labels, probs):
-            if label in all_label:
-                pos = label_pos_dict[label]
-                pred_m_auc[i, pos] = prob
-
-
-    pre = precision_score(true_m, pred_m, average='weighted', zero_division=0)
-    rec = recall_score(true_m, pred_m, average='weighted')
-    f1 = f1_score(true_m, pred_m, average='weighted')
-    auc = roc_auc_score(true_m, pred_m_auc, average='weighted')
-    prc = average_precision_score(true_m, pred_m_auc, average='weighted')
-    acc = accuracy_score(true_m, pred_m)
-    bacc = balanced_accuracy_score(true_m.argmax(axis=1), pred_m.argmax(axis=1))
-    return pre, rec, f1, auc, prc, acc, bacc
+        if ranking:
+            for label, prob in zip(pred_label[i], pred_probs[i]):
+                if label in all_label:
+                    pred_m_auc[i, label_pos_dict[label]] = prob
+    pre = rec = f1 = roc = prc = acc = bacc = None
+    if classification:
+        pre = precision_score(true_m, pred_m, average='weighted', zero_division=0)
+        rec = recall_score(true_m, pred_m, average='weighted')
+        f1 = f1_score(true_m, pred_m, average='weighted')
+        acc = accuracy_score(true_m, pred_m)
+        bacc = balanced_accuracy_score(true_m.argmax(axis=1), pred_m.argmax(axis=1))
+    if ranking:
+        roc = roc_auc_score(true_m, pred_m_auc, average='weighted')
+        prc = average_precision_score(true_m, pred_m_auc, average='weighted')
+    return pre, rec, f1, roc, prc, acc, bacc
 
 
 def write_max_sep_choices_topk(test_ids, ec_names, topk_vals, topk_idx, csv_name,

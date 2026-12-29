@@ -41,7 +41,7 @@ def fixture(root):
                     pickle.dump(obj, f)
 
 
-def simulate(root, scripts, output, strategy, disable=False):
+def simulate(root, scripts, output, strategy, disable=False, plan=None):
     args = [sys.executable, str(scripts/'driver.py'), '--mode', 'simulation',
             '--active_type', strategy, '--input_size', '64', '--hidden_size', '32',
             '--output_embedding_size', '16', '--embedding_type', 'esmc',
@@ -51,6 +51,8 @@ def simulate(root, scripts, output, strategy, disable=False):
             '--acquisition_space', 'distance', '--reference_set', 'train_plus_acquired',
             '--filter_ref', 'row', '--target_ec', '1.1.1.1', '--n_seed_target', '3',
             '--seed', '1234', '--num_queries', '4', '--num_instances', '8']
+    if plan is not None:
+        args.extend(['--eval_plan', str(plan)])
     if disable:
         args.extend(['--embedding_cache_mib', '0'])
     env = dict(os.environ, PYTHONHASHSEED='0', PYTHONDONTWRITEBYTECODE='1',

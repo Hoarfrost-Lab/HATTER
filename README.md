@@ -164,3 +164,34 @@ check out the tag to reproduce the paper exactly.
 Precomputed triplet simulations reuse up to 512 MiB of raw CPU tensor data per process. Python metadata uses extra memory. Use `--embedding_cache_mib 0` to disable reuse, or choose a smaller budget if memory is limited. Other runs default to zero. The cache checks file identity, size and timestamps on access and evicts least recently used tensors. Keep embedding files stable for the duration of a run. Learned projections, labels and predictions are recomputed as before.
 
 For a regression check, run `python -m unittest discover -s tests` and `python tests/check_simulation_cache.py` from the repository root in the HATTER environment. To compare with an earlier checkout, pass its scripts directory as the positional argument to the second command. That comparison uses synthetic vectors, two test sets and three acquisition methods. It uses deterministic CUDA kernels so small changes in the summation order do not obscure regressions.
+
+### Scheduling simulation evaluations
+
+Existing commands keep their original behavior. Without `--eval_plan`, `--eval_every` still schedules all test metrics together, with a final test and the existing run-level evaluation.
+
+Use `--eval_plan auto` for an experiment that may need later analysis. It saves model weights and labeled pool IDs after every round, including round zero. It runs the full test suite on each supplied test set at round zero and the last round. With `--target_ec`, it also reports target metrics every round. Other experiments get classification metrics every ten rounds. Omit test paths for snapshots alone.
+
+For finer control, pass `--eval_plan plan.json`. Use the file stems of the CSVs passed to `--test_data_path`, listing each exactly once. For example, with `closed.csv`, `open.csv` and `--target_ec`, the following plan tracks the target throughout, evaluates the closed test set in full at the endpoints and samples the open test set less often.
+
+```json
+{
+  "tests": {
+    "closed": {"target": {"every": 1}, "full": {"rounds": [0], "final": true}},
+    "open": {"predictions": {"rounds": [0]}, "target": {"every": 10, "final": true}}
+  },
+  "snapshots": {"every": 1}
+}
+```
+
+Each rule fires if any of its conditions match. An interval includes round zero. Use `final` to include the last round even when the interval misses it. Omitted groups are off. All groups scheduled on one split share one prediction pass. Skipping an entire split saves more time than omitting individual metrics.
+
+- `predictions` writes predictions only. Other groups also write predictions.
+- `target` reports target-specific counts, precision, recall and F1. Recall and F1 are null if there are no true examples. This measures the selected EC and does not change the training feedback.
+- `classification` reports weighted precision, recall and F1, accuracy and balanced accuracy.
+- `ranking` reports AUROC and average precision using CLEAN scores. Use only for splits with appropriate class support.
+- `hierarchy` reports hierarchical precision, recall and F1 using the existing first-label convention.
+- `full` combines classification, ranking and hierarchy.
+
+The resolved plan goes to `evaluation_plan.json`. Each selected round has its own directory. Snapshots contain `CLEAN_round.pth` and `labeled_ids.json`. Keep the source inputs, oracle logs and command alongside them for re-evaluation. Optimizer state is excluded.
+
+Explicit plans replace `--eval_every` and the extra run-level simulation tests. They use the chosen inference and reference settings throughout. Planned evaluation restores random generator state so varying the test schedule does not reseed acquisition. Legacy inference can reseed the process, so keep the original invocation when reproducing an earlier run. Run `python tests/check_schedule.py` to compare selective, full and automatic plans.
