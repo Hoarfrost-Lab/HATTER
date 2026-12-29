@@ -1,6 +1,7 @@
 import torch
 import random
 from .utils import format_esm
+from .embedding_cache import read_embedding
 from tqdm import tqdm
 
 def find_first_non_zero_distance(data):
@@ -154,20 +155,16 @@ class Triplet_dataset_with_mine_EC(torch.utils.data.Dataset):
         pos = random_positive(anchor, self.id_ec, self.ec_id)
         neg = mine_negative(anchor, self.id_ec, self.ec_id, self.mine_neg)
         
-        a = torch.load(self.path+'/'+self.emb_out_dir+'/'+anchor+'.pt')
-        p = torch.load(self.path+'/'+self.emb_out_dir+'/'+pos+'.pt')
-        n = torch.load(self.path+'/'+self.emb_out_dir+'/'+neg+'.pt')
-        
-        if self.return_anchor:
+        def vector(accession):
+            path = self.path + '/' + self.emb_out_dir + '/' + accession + '.pt'
             if self.format_esm:
-                return format_esm(a).to(device), format_esm(p).to(device), format_esm(n).to(device), (anchor, anchor_ec)
-            else:
-                return a, p, n, (anchor, anchor_ec)
+                return read_embedding(path, format_esm).to(device)
+            return read_embedding(path)
 
-        if self.format_esm:
-            return format_esm(a).to(device), format_esm(p).to(device), format_esm(n).to(device)
-
-        return a, p, n
+        triplet = (vector(anchor), vector(pos), vector(neg))
+        if self.return_anchor:
+            return (*triplet, (anchor, anchor_ec))
+        return triplet
 
     def update_ecs_and_ids(self, id_ec, ec_id, ec_id_dict, new_neg):
         self.id_ec = id_ec

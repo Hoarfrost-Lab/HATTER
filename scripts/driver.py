@@ -12,6 +12,7 @@ import json
 from dal_toolbox.utils import seed_everything as seed_everything2
 
 from clean_app.src.CLEAN.utils import seed_everything
+from clean_app.src.CLEAN.embedding_cache import configure_embedding_cache
 from clean_app.src.CLEAN.losses import SupConHardLoss
 
 from setup import get_CLEAN_NN, get_full_data_module, get_validation_only_data_module, DeterministicCLEANModel, setup_CLEAN_active_learning_model
@@ -80,6 +81,10 @@ if __name__ == "__main__":
     parser.add_argument('--n_seed_target', type=int, default=0, help="Pre-label this many known members of --target_ec before round 0. REQUIRED for the target protocol to function: the target has no EC centroid until something carrying it is labelled, so with 0 seeds the predicted-EC filter returns an empty shortlist every round and the run silently degrades to generic acquisition. Seeds are recorded as positive assays so they build the centroid and can anchor negative-assay triplets, and are logged separately so they are never counted as discoveries.")
     parser.add_argument('--eval_every', type=int, default=1, help="Evaluate on the test sets every Nth round instead of every round. Default 1 preserves the existing behaviour exactly. Per-round evaluation infers 60,135 test sequences and rebuilds the reference set, which is ~95%% of a round's wall time, so a full-pool sweep at batch 384 costs 25h at N=1 and about 3h at N=10 while still yielding 44 points on the curve. The final round is ALWAYS evaluated regardless of N, so the endpoint is never lost.")
     parser.add_argument('--checkpoint_and_eval', action='store_true', help='Whether to save intermediary checkpoints based on evaluation dataset performance')
+    parser.add_argument('--embedding_cache_mib', type=int, default=None,
+                        help='MiB of CPU embedding tensors to reuse per process. '
+                             'Defaults to 512 for precomputed triplet simulations and 0 otherwise. '
+                             'Use 0 to disable.')
     parser.add_argument('--precomputed', action='store_true', help='CLEAN ONLY! If the ESM embeddings and distance maps (train) were precomputed for ALL data.')
     parser.add_argument('--use_old_naming_convention', action='store_true', help='CLEAN ONLY! Use CLEAN naming convention for precomputed embeddings and distmaps.')
     parser.add_argument('--save_recomputed_embeddings', action='store_true', help='CLEAN ONLY! To save the distmaps and embeddings that are recomputed at the end of training for future use. Not yet supported.')
@@ -98,6 +103,12 @@ if __name__ == "__main__":
     #setup stuff
     #----------------------------------------------------------------------------------#
     args = parser.parse_args()
+    if args.embedding_cache_mib is None:
+        use_cache = args.mode == 'simulation' and args.precomputed and args.loss == 'triplet'
+        args.embedding_cache_mib = 512 if use_cache else 0
+    if args.embedding_cache_mib < 0:
+        parser.error('--embedding_cache_mib must be nonnegative')
+    configure_embedding_cache(args.embedding_cache_mib)
 
     # Re-seed from --seed. The module-level block above runs at import time,
     # before argparse exists, so it can only ever apply the default; without
