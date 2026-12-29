@@ -79,6 +79,7 @@ if __name__ == "__main__":
     parser.add_argument('--filter_level', type=str, default='ec4', choices=['ec4', 'hier3'], help="Whether only the exact EC counts (ec4) or anything sharing the first three levels (hier3).")
     parser.add_argument('--eval_inference', type=str, default='match', choices=['match', 'centroid', 'row'], help="Test-set inference rule: nearest EC centroid (CLEAN), nearest labelled sequence (row), or match = follow --filter_ref.")
     parser.add_argument('--n_seed_target', type=int, default=0, help="Pre-label this many known members of --target_ec before round 0. REQUIRED for the target protocol to function: the target has no EC centroid until something carrying it is labelled, so with 0 seeds the predicted-EC filter returns an empty shortlist every round and the run silently degrades to generic acquisition. Seeds are recorded as positive assays so they build the centroid and can anchor negative-assay triplets, and are logged separately so they are never counted as discoveries.")
+    parser.add_argument('--eval_plan', help='Use auto or a simulation JSON file for per-test metric schedules and snapshot rounds. Overrides --eval_every and root-level simulation tests.')
     parser.add_argument('--eval_every', type=int, default=1, help="Evaluate on the test sets every Nth round instead of every round. Default 1 preserves the existing behaviour exactly. Per-round evaluation infers 60,135 test sequences and rebuilds the reference set, which is ~95%% of a round's wall time, so a full-pool sweep at batch 384 costs 25h at N=1 and about 3h at N=10 while still yielding 44 points on the curve. The final round is ALWAYS evaluated regardless of N, so the endpoint is never lost.")
     parser.add_argument('--checkpoint_and_eval', action='store_true', help='Whether to save intermediary checkpoints based on evaluation dataset performance')
     parser.add_argument('--embedding_cache_mib', type=int, default=None,
@@ -103,6 +104,15 @@ if __name__ == "__main__":
     #setup stuff
     #----------------------------------------------------------------------------------#
     args = parser.parse_args()
+    plan = None
+    if args.eval_plan:
+        from evaluation_plan import load_plan
+        if args.mode != 'simulation':
+            parser.error('--eval_plan applies to simulation only')
+        try:
+            plan = load_plan(args.eval_plan, args.test_data_path, args.target_ec)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
     if args.embedding_cache_mib is None:
         use_cache = args.mode == 'simulation' and args.precomputed and args.loss == 'triplet'
         args.embedding_cache_mib = 512 if use_cache else 0
@@ -451,7 +461,7 @@ if __name__ == "__main__":
                                    loss=args.loss,
                                    eval_dataloader=eval_dataloader, 
                                    test_data_list=test_data_list,
-                                        eval_every=args.eval_every,
+                                        eval_every=args.eval_every, eval_plan=plan,
                                         target_ec=args.target_ec,
                                         n_seed_target=args.n_seed_target,
                                         seed=args.seed,
@@ -483,6 +493,11 @@ if __name__ == "__main__":
                                    model_name=args.plot_name,
                                    _format_esm=args.format_esm,
                                    save_recomputed_embeddings=args.save_recomputed_embeddings) #not supported yet
+
+        # Explicit plans own simulation testing, including final-round tests.
+        # Do not add the legacy train-only centroid pass after a scheduled run.
+        if plan is not None:
+            sys.exit(0)
 
         if args.checkpoint_and_eval and lowest_loss_model != None:
             for (test_data_name, test_data_path, test_data) in test_data_list:
